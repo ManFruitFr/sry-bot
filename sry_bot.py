@@ -76,55 +76,94 @@ def discord(hook, content, embeds=None):
     return False
 
 # ---------------------------------------------------------------- tiktok
-def tiktok_latest_ids():
-    """Retourne la liste des IDs de vidéos récentes (str). Plusieurs méthodes en secours."""
+def _abs(u):
+    if not u: return ""
+    return "https://www.tikwm.com" + u if u.startswith("/") else u
+
+def tiktok_latest():
+    """Retourne ({id: infos}, source). Plusieurs méthodes en secours."""
     errors = []
-    # 1) API publique tikwm
+    # 1) API publique tikwm (donne aussi titre, miniature, vues)
     try:
         q = urllib.parse.urlencode({"unique_id": TIKTOK_USER, "count": 10, "cursor": 0})
-        st, txt = http("https://www.tikwm.com/api/user/posts?" + q)
+        _, txt = http("https://www.tikwm.com/api/user/posts?" + q)
         js = json.loads(txt)
-        vids = (js.get("data") or {}).get("videos") or []
-        ids = [str(v.get("video_id") or v.get("id")) for v in vids if v.get("video_id") or v.get("id")]
-        if ids:
-            return ids, "tikwm"
+        out = {}
+        for v in (js.get("data") or {}).get("videos") or []:
+            vid = str(v.get("video_id") or v.get("id") or "")
+            if vid:
+                out[vid] = {"title": v.get("title") or "",
+                            "cover": _abs(v.get("origin_cover") or v.get("cover")),
+                            "duration": v.get("duration") or 0,
+                            "time": v.get("create_time") or 0}
+        if out:
+            return out, "tikwm"
         errors.append(f"tikwm: {js.get('msg') or 'vide'}")
     except Exception as e:
         errors.append(f"tikwm: {e}")
-    # 2) page profil TikTok
+    # 2) page profil TikTok (IDs seulement)
     try:
-        st, html = http(f"https://www.tiktok.com/@{TIKTOK_USER}",
-                        headers={"Accept-Language": "en-US,en;q=0.9"})
+        _, html = http(f"https://www.tiktok.com/@{TIKTOK_USER}",
+                       headers={"Accept-Language": "en-US,en;q=0.9"})
         ids = re.findall(r'/@%s/video/(\d{15,22})' % re.escape(TIKTOK_USER), html, re.I)
         m = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
         if m:
             ids += re.findall(r'"id":"(\d{18,22})"', m.group(1))
-        ids = list(dict.fromkeys(ids))
         if ids:
-            return ids, "profil"
+            return {i: {} for i in ids}, "profil"
         errors.append("profil: aucune vidéo trouvée")
     except Exception as e:
         errors.append(f"profil: {e}")
     raise RuntimeError(" | ".join(errors))
 
+def tiktok_card(vid, info, test=False):
+    url = f"https://www.tiktok.com/@{TIKTOK_USER}/video/{vid}"
+    info = dict(info or {})
+    if not info.get("title") or not info.get("cover"):       # complète via oEmbed officiel
+        try:
+            _, txt = http("https://www.tiktok.com/oembed?url=" + urllib.parse.quote(url, safe=""))
+            oe = json.loads(txt)
+            info.setdefault("title", oe.get("title") or "")
+            info["title"] = info["title"] or oe.get("title") or ""
+            info["cover"] = info.get("cover") or oe.get("thumbnail_url") or ""
+        except Exception as e:
+            log("oembed:", e)
+    title = re.sub(r"\s*#\S+", "", info.get("title") or "").strip().lower()   # sans hashtags
+    title = (title[:180] + "…") if len(title) > 180 else title
+    embed = {
+        "author": {"name": "sry · new video"},
+        "title": title or "new video",
+        "url": url,
+        "description": f"**[▶ watch on tiktok]({url})**",
+        "color": 0xF5F2EC,
+        "footer": {"text": "sry · orbit pvp · no wipe"},
+    }
+    if info.get("duration"):
+        d = int(info["duration"])
+        embed["description"] += f"  ·  {d // 60}:{d % 60:02d}"
+    if info.get("cover"):
+        embed["image"] = {"url": info["cover"]}
+    if info.get("time"):
+        embed["timestamp"] = datetime.fromtimestamp(int(info["time"]), timezone.utc).isoformat()
+    content = "🧪 test — new video just dropped 🎬" if test else f"{ping()}new video just dropped 🎬"
+    return content, [embed]
+
 def check_tiktok(state):
     if not (TIKTOK_USER and HOOK_TIKTOK):
         log("tiktok: non configuré, ignoré"); return
-    ids, src = tiktok_latest_ids()
-    ids = sorted(set(ids), key=int)            # les IDs TikTok augmentent avec le temps
+    vids, src = tiktok_latest()
+    ids = sorted(vids, key=int)                # les IDs TikTok augmentent avec le temps
     latest = ids[-1]
     last = state.get("tiktok_last_id")
     log(f"tiktok ({src}): dernière vidéo {latest}, mémorisée {last}")
     if TEST:
-        discord(HOOK_TIKTOK, f"🧪 test sry bot — last tiktok:\nhttps://www.tiktok.com/@{TIKTOK_USER}/video/{latest}")
+        discord(HOOK_TIKTOK, *tiktok_card(latest, vids[latest], test=True))
         state["tiktok_last_id"] = latest; return
     if last is None:                            # 1er lancement : on mémorise sans poster
         state["tiktok_last_id"] = latest; log("tiktok: initialisé"); return
     new = [i for i in ids if int(i) > int(last)][-3:]   # max 3 d'un coup
     for vid in new:
-        ok = discord(HOOK_TIKTOK, f"{ping()}new video just dropped 🎬\n"
-                                  f"https://www.tiktok.com/@{TIKTOK_USER}/video/{vid}")
-        if ok:
+        if discord(HOOK_TIKTOK, *tiktok_card(vid, vids[vid])):
             state["tiktok_last_id"] = vid
 
 # ---------------------------------------------------------------- twitch
@@ -158,8 +197,8 @@ def check_twitch(state):
         "image": {"url": thumb},
         "footer": {"text": "sry · orbit pvp · no wipe"},
     }
-    prefix = "🧪 test — " if TEST else ""
-    if discord(HOOK_TWITCH, f"{prefix}{ping()}sry is live 🔴 {url}", [embed]):
+    prefix = "🧪 test — " if TEST else ping()
+    if discord(HOOK_TWITCH, f"{prefix}sry is live 🔴 {url}", [embed]):
         state["twitch_last_stream"] = sid
         state["twitch_live"] = True
 
