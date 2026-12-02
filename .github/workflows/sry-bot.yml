@@ -1,43 +1,26 @@
 {
  "name": "sry bot",
  "on": {
-  "schedule": [
-   {
-    "cron": "*/10 * * * *"
-   }
-  ],
-  "workflow_dispatch": {
-   "inputs": {
-    "test": {
-     "description": "Mode test",
-     "type": "boolean",
-     "default": false
-    }
-   }
-  }
+  "schedule": [{"cron": "*/10 * * * *"}],
+  "workflow_dispatch": {"inputs": {"test": {"description": "Mode test", "type": "boolean", "default": false}}}
  },
- "permissions": {
-  "contents": "write"
- },
- "concurrency": {
-  "group": "sry-bot",
-  "cancel-in-progress": false
- },
+ "permissions": {"contents": "write"},
+ "concurrency": {"group": "sry-bot", "cancel-in-progress": false},
  "jobs": {
   "check": {
    "runs-on": "ubuntu-latest",
    "timeout-minutes": 6,
    "steps": [
-    {
-     "uses": "actions/checkout@v4"
-    },
+    {"uses": "actions/checkout@v4"},
+    {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
     {
      "name": "Install browser",
-     "run": "pip install --quiet playwright==1.48.0 && python3 -m playwright install --with-deps chromium > /dev/null"
+     "continue-on-error": true,
+     "run": "python -m pip install --quiet playwright==1.48.0 && python -m playwright install --with-deps chromium > /dev/null"
     },
     {
      "name": "Check TikTok + Twitch",
-     "run": "python3 sry_bot.py",
+     "run": "python sry_bot.py",
      "env": {
       "TIKTOK_USER": "${{ vars.TIKTOK_USER }}",
       "TWITCH_USER": "${{ vars.TWITCH_USER }}",
