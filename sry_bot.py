@@ -80,10 +80,29 @@ def _abs(u):
     if not u: return ""
     return "https://www.tikwm.com" + u if u.startswith("/") else u
 
+def _vid_time(i):
+    try:
+        return int(i) >> 32            # les IDs TikTok contiennent leur date de création
+    except Exception:
+        return 0
+
+def _valid(i, exclude=()):
+    t = _vid_time(i)
+    return i not in exclude and 1577836800 < t <= time.time() + 86400
+
+def tiktok_user_id():
+    """ID numérique du compte (à exclure : ce n'est pas une vidéo)."""
+    try:
+        _, html = http(f"https://www.tiktok.com/@{TIKTOK_USER}", headers={"Accept-Language": "en-US,en;q=0.9"})
+        m = re.search(r'"user":\{"id":"(\d+)"', html)
+        return {m.group(1)} if m else set()
+    except Exception:
+        return set()
+
 def tiktok_latest():
-    """Retourne ({id: infos}, source). Plusieurs méthodes en secours."""
+    """Retourne ({id: infos}, source). Plusieurs méthodes en secours, de la plus légère à la plus lourde."""
     errors = []
-    # 1) API publique tikwm (donne aussi titre, miniature, vues)
+    # 1) API publique tikwm (titre, miniature, durée)
     try:
         q = urllib.parse.urlencode({"unique_id": TIKTOK_USER, "count": 10, "cursor": 0})
         _, txt = http("https://www.tikwm.com/api/user/posts?" + q)
@@ -91,7 +110,7 @@ def tiktok_latest():
         out = {}
         for v in (js.get("data") or {}).get("videos") or []:
             vid = str(v.get("video_id") or v.get("id") or "")
-            if vid:
+            if _valid(vid):
                 out[vid] = {"title": v.get("title") or "",
                             "cover": _abs(v.get("origin_cover") or v.get("cover")),
                             "duration": v.get("duration") or 0,
@@ -101,19 +120,49 @@ def tiktok_latest():
         errors.append(f"tikwm: {js.get('msg') or 'vide'}")
     except Exception as e:
         errors.append(f"tikwm: {e}")
-    # 2) page profil TikTok (IDs seulement)
+    excl = tiktok_user_id()
+    # 2) lecteur d'intégration officiel du profil (liste les dernières vidéos)
     try:
-        _, html = http(f"https://www.tiktok.com/@{TIKTOK_USER}",
-                       headers={"Accept-Language": "en-US,en;q=0.9"})
-        ids = re.findall(r'/@%s/video/(\d{15,22})' % re.escape(TIKTOK_USER), html, re.I)
-        m = re.search(r'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
-        if m:
-            ids += re.findall(r'"id":"(\d{18,22})"', m.group(1))
+        _, html = http(f"https://www.tiktok.com/embed/@{TIKTOK_USER}", headers={"Accept-Language": "en-US,en;q=0.9"})
+        ids = re.findall(r'/video/(\d{18,20})', html) + re.findall(r'"(?:id|videoId|itemId)":"(\d{18,20})"', html)
+        ids = [i for i in dict.fromkeys(ids) if _valid(i, excl)]
         if ids:
-            return {i: {} for i in ids}, "profil"
-        errors.append("profil: aucune vidéo trouvée")
+            return {i: {} for i in ids}, "embed"
+        errors.append("embed: aucune vidéo")
     except Exception as e:
-        errors.append(f"profil: {e}")
+        errors.append(f"embed: {e}")
+    # 3) vrai navigateur (Playwright) sur la page profil
+    try:
+        from playwright.sync_api import sync_playwright
+        found = []
+        with sync_playwright() as p:
+            b = p.chromium.launch()
+            pg = b.new_page(user_agent=UA, locale="en-US", viewport={"width": 1280, "height": 900})
+            def on_resp(r):
+                if "item_list" in r.url:
+                    try:
+                        for it in (r.json().get("itemList") or []):
+                            found.append(str(it.get("id")))
+                    except Exception:
+                        pass
+            pg.on("response", on_resp)
+            pg.goto(f"https://www.tiktok.com/@{TIKTOK_USER}", wait_until="domcontentloaded", timeout=45000)
+            try:
+                pg.wait_for_selector('a[href*="/video/"]', timeout=20000)
+            except Exception:
+                pass
+            pg.wait_for_timeout(3000)
+            for h in pg.eval_on_selector_all('a[href*="/video/"]', "els => els.map(e => e.href)"):
+                m = re.search(r"/video/(\d{18,20})", h)
+                if m:
+                    found.append(m.group(1))
+            b.close()
+        ids = [i for i in dict.fromkeys(found) if _valid(i, excl)]
+        if ids:
+            return {i: {} for i in ids}, "navigateur"
+        errors.append("navigateur: aucune vidéo (captcha ?)")
+    except Exception as e:
+        errors.append(f"navigateur: {e}")
     raise RuntimeError(" | ".join(errors))
 
 def tiktok_card(vid, info, test=False):
@@ -152,19 +201,22 @@ def check_tiktok(state):
     if not (TIKTOK_USER and HOOK_TIKTOK):
         log("tiktok: non configuré, ignoré"); return
     vids, src = tiktok_latest()
-    ids = sorted(vids, key=int)                # les IDs TikTok augmentent avec le temps
+    ids = sorted(vids, key=int)
     latest = ids[-1]
-    last = state.get("tiktok_last_id")
-    log(f"tiktok ({src}): dernière vidéo {latest}, mémorisée {last}")
+    seen = state.get("tiktok_seen")
+    log(f"tiktok ({src}): {len(ids)} vidéos trouvées, la plus récente {latest} "
+        f"({datetime.fromtimestamp(_vid_time(latest), timezone.utc):%d/%m %H:%M} UTC)")
+    state.pop("tiktok_last_id", None)          # ancienne mémoire (bugguée) supprimée
     if TEST:
         discord(HOOK_TIKTOK, *tiktok_card(latest, vids[latest], test=True))
-        state["tiktok_last_id"] = latest; return
-    if last is None:                            # 1er lancement : on mémorise sans poster
-        state["tiktok_last_id"] = latest; log("tiktok: initialisé"); return
-    new = [i for i in ids if int(i) > int(last)][-3:]   # max 3 d'un coup
+    if seen is None:                            # 1er lancement : on mémorise sans poster
+        state["tiktok_seen"] = ids[-60:]; log("tiktok: initialisé"); return
+    recent = time.time() - 3 * 86400             # jamais de vieilles vidéos (anti-spam)
+    new = [i for i in ids if i not in seen and _vid_time(i) > recent][-3:]
     for vid in new:
-        if discord(HOOK_TIKTOK, *tiktok_card(vid, vids[vid])):
-            state["tiktok_last_id"] = vid
+        if TEST or discord(HOOK_TIKTOK, *tiktok_card(vid, vids[vid])):
+            seen.append(vid)
+    state["tiktok_seen"] = (seen + [i for i in ids if i not in seen and i not in new])[-60:]
 
 # ---------------------------------------------------------------- twitch
 def check_twitch(state):
